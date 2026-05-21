@@ -7,9 +7,12 @@
 //! It is intended to be used in conjuction with the [`shim`] implemented in
 //! this crate.
 
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::cell::RefCell;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+extern crate alloc;
 
 use litebox::platform::{
     ImmediatelyWokenUp, RawMutex, RawMutexProvider, RawPointerProvider, ThreadProvider,
@@ -17,7 +20,7 @@ use litebox::platform::{
     trivial_providers::{TransparentConstPtr, TransparentMutPtr},
 };
 
-use crate::context::{ExecutionContext, GuestRequest};
+use crate::context::{ExecutionContext, GuestAction, GuestRequest};
 
 /// The harness platform.
 ///
@@ -27,44 +30,81 @@ use crate::context::{ExecutionContext, GuestRequest};
 /// (correctly) reports as a leak.
 ///
 /// For the harness we want clean shutdown so that Miri's leak checker stays
-/// meaningful for tests built on top of the harness. The
-/// [`HarnessRunner`](crate::runner::HarnessRunner) owns the heap allocation
-/// backing this platform, hands out a `&'static`-typed reference (via `unsafe`)
-/// for as long as it lives, and reclaims the allocation in its `Drop` impl —
-/// after first joining every thread spawned through the platform. See the
-/// documentation on [`HarnessRunner`](crate::HarnessRunner) for the soundness
-/// caveats of that pattern.
+/// meaningful for tests built on top of the harness. The platform is therefore
+/// held inside an [`Arc`]:
 ///
-/// This relies on implementation internals of the [`litebox`] core, namely that
-/// it does not duplicate and store the internal `'static` reference beyond the
-/// lifetime of the [`litebox::LiteBox`] struct and all the threads. This is
-/// acceptable for e2e tests running under Miri, as any double-frees or
-/// use-after-frees will become hard-errors in Miri immediately.
+/// - The [`HarnessRunner`](crate::runner::HarnessRunner) holds one strong
+///   reference for the duration of the test, and derives a `&'static`-typed
+///   reference from it (via `Arc::as_ptr`) which it hands to
+///   [`litebox::LiteBox::new`].
+/// - Every harness-spawned thread (and every [`crate::GuestApi`] handed to a
+///   guest function) holds its own strong reference, keeping the allocation
+///   alive for at least as long as the thread runs.
+/// - On runner shutdown, all threads are joined, [`litebox::LiteBox`] is
+///   dropped, and the runner asserts (via [`Arc::strong_count`] /
+///   [`Arc::into_inner`]) that no extra strong references survived — turning
+///   any forgotten reference into a hard test failure instead of a silent leak.
+///
+/// `weak_self` is an internal back-pointer used by methods that only have
+/// `&self` (notably [`ThreadProvider::spawn_thread`]) to recover an
+/// `Arc<Self>` they can hand to spawned threads. It is populated exactly once
+/// by [`HarnessPlatform::new_arc`].
 pub struct HarnessPlatform {
     /// Join handles for threads spawned via [`ThreadProvider::spawn_thread`]
     /// and the runner.
     ///
     /// Kept around so the runner can wait for them to finish.
     spawned: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Self-referential weak handle, populated by [`Self::new_arc`].
+    ///
+    /// Allows `&self` methods to obtain an `Arc<Self>` without resorting to
+    /// raw-pointer lifetime extension. Always [`OnceLock::get`]-able after
+    /// [`Self::new_arc`] returns.
+    weak_self: OnceLock<Weak<HarnessPlatform>>,
 }
 
 impl HarnessPlatform {
-    /// Construct a new platform value.
+    /// Construct a new platform value wrapped in an [`Arc`].
     ///
     /// Most callers should use [`crate::HarnessRunner`] rather than
     /// instantiating a platform directly; see this struct's documentation for
     /// an explanation.
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn new_arc() -> Arc<Self> {
+        let arc = Arc::new(Self {
             spawned: Mutex::new(Vec::new()),
-        }
+            weak_self: OnceLock::new(),
+        });
+        arc.weak_self
+            .set(Arc::downgrade(&arc))
+            .expect("weak_self was already set");
+        arc
+    }
+
+    /// Recover an `Arc<Self>` from `&self`, using the weak back-pointer
+    /// populated by [`Self::new_arc`].
+    fn arc_self(&self) -> Arc<Self> {
+        self.weak_self
+            .get()
+            .expect("HarnessPlatform was not constructed via `new_arc`")
+            .upgrade()
+            .expect("HarnessPlatform was dropped while still in use")
     }
 
     /// Take and join all threads registered with the platform so far.
+    ///
+    /// Loops until the spawned-handle list is observed empty after a join
+    /// pass: a child thread that calls [`ThreadProvider::spawn_thread`] may
+    /// register additional join handles concurrently with this drain, and we
+    /// must wait for those too.
     pub(crate) fn join_all_spawned(&self) {
-        let handles = core::mem::take(&mut *self.spawned.lock().unwrap());
-        for h in handles {
-            h.join().expect("harness-spawned thread panicked");
+        loop {
+            let handles = core::mem::take(&mut *self.spawned.lock().unwrap());
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                h.join().expect("harness-spawned thread panicked");
+            }
         }
     }
 
@@ -182,10 +222,7 @@ std::thread_local! {
 pub(crate) fn with_current_thread_handle<R>(f: impl FnOnce() -> R) -> R {
     let handle = HarnessThreadHandle::new(std::thread::current());
     CURRENT_THREAD.with_borrow_mut(|slot| {
-        assert!(
-            slot.is_none(),
-            "can't nest threads!"
-        );
+        assert!(slot.is_none(), "can't nest threads!");
         *slot = Some(handle);
     });
     let result = f();
@@ -200,22 +237,32 @@ impl ThreadProvider for HarnessPlatform {
     type ThreadSpawnError = std::io::Error;
     type ThreadHandle = HarnessThreadHandle;
 
+    // TODO: safety docs
     unsafe fn spawn_thread(
         &self,
-        _ctx: &Self::ExecutionContext,
-        _init_thread: Box<dyn litebox::shim::InitThread<ExecutionContext = Self::ExecutionContext>>,
+        ctx: &Self::ExecutionContext,
+        init_thread: Box<dyn litebox::shim::InitThread<ExecutionContext = Self::ExecutionContext>>,
     ) -> Result<(), Self::ThreadSpawnError> {
-        // The bare-minimum scaffold does not yet drive guest-initiated thread creation
-        // (`clone(2)`-style). The harness runner spawns the initial thread directly through
-        // an internal path that can move the context's owned closure; see
-        // [`crate::runner::HarnessRunner::run`].
-        //
-        // We leave this as `unimplemented!` rather than a no-op so that any future test
-        // exercising this path fails loudly until it is implemented properly.
-        unimplemented!(
-            "HarnessPlatform::spawn_thread is not yet wired up; the runner spawns the \
-             initial thread directly"
-        )
+        // Extract the new thread's function from the parent context. The
+        // harness models thread creation by attaching the new thread's `FnOnce`
+        // closure to the parent's `ExecutionContext` as a
+        // `GuestRequest::SpawnThread` request (the analogue of staging PC/SP
+        // register values in a real platform).
+        let ExecutionContext::Request(GuestRequest::SpawnThread { new_thread_fun }) = ctx else {
+            panic!(
+                "HarnessPlatform::spawn_thread called with a context that is not a \
+                 `GuestRequest::SpawnThread` request: {ctx:?}"
+            );
+        };
+        let fun = new_thread_fun
+            .lock()
+            .unwrap()
+            .take()
+            .expect("SpawnThread request was already consumed");
+
+        let child_ctx = ExecutionContext::Action(GuestAction::Start(fun));
+        spawn_guest_thread(self.arc_self(), init_thread, child_ctx);
+        Ok(())
     }
 
     fn current_thread(&self) -> Self::ThreadHandle {
@@ -233,9 +280,13 @@ impl ThreadProvider for HarnessPlatform {
 }
 
 /// Spawn a guest thread that takes ownership of `ctx` and runs the shim's `init` entry
-/// point on it. Used by [`crate::HarnessRunner::run`].
+/// point on it. Used by [`crate::HarnessRunner::run`] and by
+/// [`ThreadProvider::spawn_thread`].
+///
+/// The spawned thread's closure owns an `Arc<HarnessPlatform>` clone, which
+/// keeps the platform allocation alive for at least the thread's lifetime.
 pub(crate) fn spawn_guest_thread(
-    platform: &'static HarnessPlatform,
+    platform: Arc<HarnessPlatform>,
     init_thread: Box<dyn litebox::shim::InitThread<ExecutionContext = ExecutionContext>>,
     mut ctx: ExecutionContext,
 ) {
@@ -244,11 +295,13 @@ pub(crate) fn spawn_guest_thread(
             with_current_thread_handle(|| {
                 let shim = init_thread.init();
                 let _continue_op = shim.init(&mut ctx);
-                // For the bare-minimum scaffold there is nothing further to do once the
-                // initial entry returns: the guest body either ran to completion (leaving
-                // `ctx.action == GuestAction::Exit`) or the shim asked us to terminate. In
-                // either case we just drop everything and let the thread exit.
+                // For the bare-minimum scaffold there is nothing further to do
+                // once the initial entry returns: the guest function either ran
+                // to completion (leaving `ctx` as `Request(Exit)`) or the shim
+                // asked us to terminate.
                 assert!(matches!(ctx, ExecutionContext::Request(GuestRequest::Exit)));
+                // `platform` (an `Arc<HarnessPlatform>`) is dropped here as the closure
+                // ends, releasing this thread's strong reference.
             });
         })
         .expect("failed to spawn harness guest thread");

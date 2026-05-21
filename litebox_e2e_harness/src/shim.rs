@@ -9,18 +9,23 @@
 //! entry points (`syscall`, `exception`, `interrupt`, `reenter`) all terminate the thread.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 
 extern crate alloc;
 
 use litebox::shim::{ContinueOperation, EnterShim, InitThread};
 
 use crate::context::{ExecutionContext, GuestAction, GuestApi, GuestRequest, ThreadEntryPoint};
+use crate::platform::HarnessPlatform;
 
 /// The harness shim, implementing [`EnterShim`].
 ///
-/// The shim is intentionally tiny: it has no per-thread state for the initial scaffold.
-/// Future iterations will likely grow per-thread state (e.g., file descriptor tables) here.
-pub struct HarnessShim;
+/// The shim is intentionally tiny: it holds an [`Arc<HarnessPlatform>`] so it
+/// can construct a [`GuestApi`] for the guest body when it enters
+/// [`EnterShim::init`].
+pub struct HarnessShim {
+    platform: Arc<HarnessPlatform>,
+}
 
 impl EnterShim for HarnessShim {
     type ExecutionContext = ExecutionContext;
@@ -35,7 +40,7 @@ impl EnterShim for HarnessShim {
             panic!("Initial ExecutionContext must be GuestAction::Start, not {owned_ctx:?}");
         };
 
-        let api = GuestApi::new();
+        let api = GuestApi::new(Arc::clone(&self.platform));
         body(&api);
 
         ContinueOperation::Terminate
@@ -61,14 +66,19 @@ impl EnterShim for HarnessShim {
 
 /// The harness [`InitThread`].
 ///
-/// `init` returns a fresh [`HarnessShim`] on the new thread; the harness does not (yet)
-/// require any per-thread setup such as TLS registration.
-pub struct HarnessInitThread;
+/// Carries an [`Arc<HarnessPlatform>`] which it hands off to the
+/// [`HarnessShim`] it constructs in [`InitThread::init`]. This is how the
+/// platform reference reaches the guest body via [`GuestApi`].
+pub struct HarnessInitThread {
+    pub(crate) platform: Arc<HarnessPlatform>,
+}
 
 impl InitThread for HarnessInitThread {
     type ExecutionContext = ExecutionContext;
 
     fn init(self: Box<Self>) -> Box<dyn EnterShim<ExecutionContext = Self::ExecutionContext>> {
-        Box::new(HarnessShim)
+        Box::new(HarnessShim {
+            platform: self.platform,
+        })
     }
 }

@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The harness runner: ties [`HarnessPlatform`] and [`HarnessShim`] together and provides a
-//! single entry point for tests to run a guest body.
-//!
-//! [`HarnessShim`]: crate::shim::HarnessShim
+//! An end-to-end harness runner, wiring up [`shim`] and [`platform`] into a
+//! LiteBox environment that runs entirely within the Rust Abstract Machine and
+//! can be used for Miri tests.
 
 use alloc::boxed::Box;
 use core::mem::ManuallyDrop;
@@ -17,73 +16,66 @@ use crate::context::{ExecutionContext, GuestApi};
 use crate::platform::{HarnessPlatform, spawn_guest_thread};
 use crate::shim::HarnessInitThread;
 
-/// Bundles a [`HarnessPlatform`] with a [`LiteBox`] instance built on top of it, ready to
-/// run guest bodies.
+struct SendSyncPtr<T>(pub *mut T);
+unsafe impl<T: Send> Send for SendSyncPtr<T> {}
+unsafe impl<T: Sync> Sync for SendSyncPtr<T> {}
+
+/// A runner that combines [`shim`] and [`platform`] into a LiteBox environment
+/// that runs entirely within the Rust Abstract Machine and can be used for Miri
+/// tests.
 ///
-/// ## Why this type owns and reclaims a heap allocation
+/// ## `'static`s and Memory Management
 ///
-/// [`LiteBox::new`] requires a `&'static Platform`. Production code typically satisfies
-/// that with [`Box::leak`]. That works, but Miri (correctly) reports the leak — which would
-/// hide other, real leaks in any Miri test that builds on top of the harness.
+/// [`LiteBox::new`] requires a `&'static Platform`. Real runners typically
+/// create this with [`Box::leak`]. That works, but Miri (correctly) reports the
+/// leak. If we simply disable the leak detector, this could hide other, real
+/// leaks in any Miri test that builds on top of the harness.
 ///
-/// To keep Miri's leak checker meaningful for harness-based tests, this runner instead owns
-/// the heap allocation backing its [`HarnessPlatform`], hands out a `&'static`-typed
-/// reference via `unsafe`, and reclaims the allocation in its [`Drop`] impl.
+/// To keep Miri's leak checker meaningful for harness-based tests, this runner
+/// instead owns the heap allocation backing its [`HarnessPlatform`]. It then
+/// hands out a `&'static`-typed reference via `unsafe`, and reclaims the
+/// allocation in its [`Drop`] impl.
 ///
-/// ## Soundness caveat
+/// ### Unsoundness
 ///
-/// **This is _not_ a sound abstraction in the general case.** The reason `LiteBox::new`
-/// requires a true `&'static` is precisely that LiteBox makes no formal API guarantee about
-/// where it (or its subsystems) stash that reference — in particular, there is no
-/// guarantee that all such references are released by the time the `LiteBox` value is
-/// dropped. We rely on the current implementation behaving that way for the subset of
-/// subsystems exercised by harness tests.
-///
-/// The pattern is acceptable *for this test harness only*, because:
-///
-/// 1. The whole point of the harness is to be run under Miri, and Miri detects both
-///    use-after-free (via Stacked/Tree Borrows and uninit-memory checks) and double-free
-///    as **hard errors**, not as leaks. So if a future change to LiteBox starts retaining
-///    a platform reference past `LiteBox`'s drop — or hands one out to a thread we don't
-///    join — the next harness test exercising that path will fail loudly under Miri.
-/// 2. The runner explicitly joins every thread it spawns before reclaiming the allocation.
-///
-/// If LiteBox ever grows a formal `'a` lifetime on `LiteBox::new` (so that the borrow
-/// checker enforces the constraint we currently assume), this type can drop the `unsafe`
-/// pieces entirely.
+/// This is not a sound thing to do in general. We're relying on the internal
+/// implementation detail that [`LiteBox`] does not retain this `'static`
+/// reference anywhere after its struct has been dropped and all threads have
+/// been joined. If this invariant were to be violated, we could have a
+/// use-after-free. While this is UB, in Miri this gets flagged immediately and
+/// turned into a hard error. Thus, this is an acceptable thing to do for these
+/// Miri tests exclusively.
 pub struct HarnessRunner {
-    /// Raw pointer to the heap-allocated [`HarnessPlatform`]. Owned by `self`; reclaimed in
-    /// [`Drop`]. We use `*mut` rather than `Box<HarnessPlatform>` so that the
-    /// `&'static`-typed references we hand out do not alias a live `Box` (which would be
-    /// UB under Stacked/Tree Borrows).
-    platform_ptr: *mut HarnessPlatform,
-    /// [`LiteBox`] holds a `&'static HarnessPlatform` derived from `platform_ptr`. We wrap
-    /// it in [`ManuallyDrop`] so that we can guarantee the right shutdown order in
-    /// [`Drop`] (drop the [`LiteBox`] before reclaiming the platform allocation).
+    /// Raw pointer to the heap-allocated [`HarnessPlatform`]. Owned by `self`;
+    /// reclaimed in [`Drop`]. We use `*mut` rather than `Box<HarnessPlatform>`
+    /// so that the `&'static`-typed references are not mutably aliased
+    /// (``Box::leak would give us a `mut` ptr).
+    platform_ptr: SendSyncPtr<HarnessPlatform>,
+    /// [`LiteBox`] holds a `&'static HarnessPlatform` derived from
+    /// `platform_ptr`. We wrap it in [`ManuallyDrop`] so that we can guarantee
+    /// the right shutdown order in [`Drop`] (drop the [`LiteBox`] before
+    /// reclaiming the platform allocation).
     litebox: ManuallyDrop<LiteBox<HarnessPlatform>>,
 }
 
-// SAFETY: `*mut HarnessPlatform` is `!Send + !Sync` by default, but the value behind the
-// pointer is `Send + Sync`. The pointer is logically a unique owning handle to that value
-// for the duration of `Self`, so it is sound to transfer `HarnessRunner` between threads.
-unsafe impl Send for HarnessRunner {}
-unsafe impl Sync for HarnessRunner {}
-
 impl HarnessRunner {
-    /// Build a fresh runner with its own [`HarnessPlatform`] and a new [`LiteBox`].
     pub fn new() -> Self {
         let platform_ptr = Box::into_raw(Box::new(HarnessPlatform::new()));
-        // SAFETY: `platform_ptr` was just obtained from `Box::into_raw` and is currently
-        // owned solely by `self`. We hand out a `&'static`-typed reference whose actual
-        // lifetime is bounded by `Self::drop`; see the soundness caveat on
-        // `HarnessRunner`. Briefly: we rely on LiteBox not stashing copies of this
-        // reference past its own drop and on `Drop` joining spawned threads before
-        // reclaiming the allocation. Miri's UAF and double-free checks act as the safety
-        // net for that assumption.
+
+        // SAFETY / UNSOUNDESS:
+        //
+        // `platform_ptr` was just obtained from `Box::into_raw` and is
+        // currently owned solely by `self`. We hand out a `&'static`-typed
+        // reference and rely on the fact that [`LiteBox`] doesn't stash this
+        // pointer anywhere after all threads have joined and the [`LiteBox`]
+        // struct has been dropped. See the "Unsoundness" comment on this struct
+        // for more detailed reasoning as to why that can be acceptable here.
         let platform_static: &'static HarnessPlatform = unsafe { &*platform_ptr };
+
         let litebox = LiteBox::new(platform_static);
+
         Self {
-            platform_ptr,
+            platform_ptr: SendSyncPtr(platform_ptr),
             litebox: ManuallyDrop::new(litebox),
         }
     }
@@ -91,7 +83,7 @@ impl HarnessRunner {
     /// Access the underlying platform reference.
     pub fn platform(&self) -> &HarnessPlatform {
         // SAFETY: `platform_ptr` is valid for as long as `Self` lives; see `Drop`.
-        unsafe { &*self.platform_ptr }
+        unsafe { &*self.platform_ptr.0 }
     }
 
     /// Access the underlying [`LiteBox`] instance.
@@ -105,11 +97,9 @@ impl HarnessRunner {
     where
         F: FnOnce(&GuestApi) + Send + 'static,
     {
-        // SAFETY: see `Self::new` and the soundness caveat on `HarnessRunner`. We hand out
-        // a `&'static`-typed reference; `join_all_spawned` (called both here and in
-        // `Drop`) ensures the spawned thread completes before the platform allocation is
-        // reclaimed.
-        let platform_static: &'static HarnessPlatform = unsafe { &*self.platform_ptr };
+        // SAFETY: `platform_ptr` is valid for as long as `Self` lives; see `Drop`.
+        let platform_static: &'static HarnessPlatform = unsafe { &*self.platform_ptr.0 };
+
         let ctx = ExecutionContext::start(guest);
         spawn_guest_thread(platform_static, Box::new(HarnessInitThread), ctx);
         self.platform().join_all_spawned();
@@ -138,6 +128,6 @@ impl Drop for HarnessRunner {
         // SAFETY: `platform_ptr` was obtained from `Box::into_raw` in `Self::new`. The only
         // outstanding `&'static`-typed references to it lived in the now-dropped `LiteBox`
         // and in the now-joined spawned threads. We will not access it again.
-        unsafe { drop(Box::from_raw(self.platform_ptr)) };
+        unsafe { drop(Box::from_raw(self.platform_ptr.0)) };
     }
 }

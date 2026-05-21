@@ -1,23 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! # LiteBox end-to-end test harness
+//! # LiteBox E2E Test Harness
 //!
-//! `litebox_e2e_harness` is a pure-Rust shim + platform + runner combined into a single crate.
-//! It is intended to drive end-to-end tests of the [`litebox`] core, including under
-//! [Miri](https://github.com/rust-lang/miri).
+//! This implements a pure-Rust shim + platform + runner combined into a single
+//! crate. It can be used to perform end-to-end tests on the [`litebox`] core
+//! crate, without relying on anything outside of the Rust Abstract Machine
+//! (like ISA-specific assembly). This allows writing, e.g., Miri tests that
+//! check for soundness bugs or memory leaks.
 //!
-//! Unlike production platforms and shims (e.g., [`litebox_platform_linux_userland`] and
-//! [`litebox_shim_linux`]) — which move register-bank style execution contexts (e.g.,
-//! `pt_regs`) across the shim/platform boundary and rely on platform-specific assembly to
-//! resume guest code — this harness represents the execution context as ordinary Rust types
-//! and "runs the guest" by invoking a `Box<dyn FnOnce>` on a Rust [`std::thread`]. This keeps
-//! the entire end-to-end code path inside pure (mostly safe) Rust, which Miri can interpret.
-//!
-//! The current scaffolding is intentionally minimal: it implements only the platform traits
-//! required to construct a [`litebox::LiteBox`] instance and spawn a thread that runs a guest
-//! body. Additional surface area (file system, syscall plumbing, time, etc.) is expected to
-//! be added incrementally.
+//! This shim moves regular Rust types (structs and enums) between the shim and
+//! platform through the core. It's threads are native boxed Rust closures,
+//! which are run on Rust's standard library threads. This is sufficiently
+//! expressive to model the behavior of real-world shims and find, e.g.,
+//! concurrency-related soundness issues.
 
 pub mod context;
 pub mod platform;

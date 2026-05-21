@@ -14,7 +14,7 @@ extern crate alloc;
 
 use litebox::shim::{ContinueOperation, EnterShim, InitThread};
 
-use crate::context::{ExecutionContext, GuestAction, GuestApi};
+use crate::context::{ExecutionContext, GuestAction, GuestApi, GuestRequest, ThreadEntryPoint};
 
 /// The harness shim, implementing [`EnterShim`].
 ///
@@ -29,17 +29,16 @@ impl EnterShim for HarnessShim {
         // Take the `Start` closure out of the context (replacing it with `Exit`) so that we
         // own it and can invoke it. If the action is not `Start`, that's a programmer error
         // — `init` must only be called once, on a freshly constructed context.
-        let action = core::mem::replace(&mut ctx.action, GuestAction::Exit);
-        match action {
-            GuestAction::Start(body) => {
-                let api = GuestApi::new();
-                body(&api);
-                ContinueOperation::Terminate
-            }
-            GuestAction::Exit => {
-                panic!("HarnessShim::init called on an ExecutionContext that has already exited");
-            }
-        }
+        let owned_ctx = core::mem::replace(ctx, ExecutionContext::Request(GuestRequest::Exit));
+
+        let ExecutionContext::Action(GuestAction::Start(ThreadEntryPoint(body))) = owned_ctx else {
+            panic!("Initial ExecutionContext must be GuestAction::Start, not {owned_ctx:?}");
+        };
+
+        let api = GuestApi::new();
+        body(&api);
+
+        ContinueOperation::Terminate
     }
 
     fn syscall(&self, _ctx: &mut Self::ExecutionContext) -> ContinueOperation {

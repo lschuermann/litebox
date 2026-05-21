@@ -1,12 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The harness platform: a minimal, Miri-friendly implementation of just enough
-//! [`litebox::platform`] traits to construct a [`litebox::LiteBox`] and spawn a thread.
-//!
-//! This is intentionally not a full [`litebox::platform::Provider`]; it implements only the
-//! sub-traits we need for the initial scaffolding. Other traits (time, IP, punchthrough, …)
-//! will be added as the harness grows.
+//! A minimal [`litebox::platform`] implementation to construct a
+//! [`litebox::LiteBox`] and spawn a thread. This does not rely on anything
+//! outside of the Rust Abstract Machine, and as such can be used in Miri tests.
+//! It is intended to be used in conjuction with the [`shim`] implemented in
+//! this crate.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::cell::RefCell;
@@ -18,30 +17,44 @@ use litebox::platform::{
     trivial_providers::{TransparentConstPtr, TransparentMutPtr},
 };
 
-use crate::context::{ExecutionContext, GuestAction};
+use crate::context::{ExecutionContext, GuestRequest};
 
 /// The harness platform.
 ///
-/// Production [`litebox::platform::Provider`] implementations are typically held behind a
-/// `&'static` because [`litebox::LiteBox::new`] demands one. In production that is usually
-/// satisfied via [`Box::leak`], which Miri (correctly) reports as a leak.
+/// Production [`litebox::platform::Provider`] implementations are typically
+/// held behind a `&'static` because [`litebox::LiteBox::new`] demands one. In
+/// production that is usually satisfied via [`Box::leak`], which Miri
+/// (correctly) reports as a leak.
 ///
-/// For the harness we want clean shutdown so that Miri's leak checker stays meaningful for
-/// tests built on top of the harness. The [`HarnessRunner`](crate::HarnessRunner) owns the
-/// heap allocation backing this platform, hands out a `&'static`-typed reference (via
-/// `unsafe`) for as long as it lives, and reclaims the allocation in its `Drop` impl —
-/// after first joining every thread spawned through the platform. See the documentation on
-/// [`HarnessRunner`](crate::HarnessRunner) for the soundness caveats of that pattern.
+/// For the harness we want clean shutdown so that Miri's leak checker stays
+/// meaningful for tests built on top of the harness. The
+/// [`HarnessRunner`](crate::runner::HarnessRunner) owns the heap allocation
+/// backing this platform, hands out a `&'static`-typed reference (via `unsafe`)
+/// for as long as it lives, and reclaims the allocation in its `Drop` impl —
+/// after first joining every thread spawned through the platform. See the
+/// documentation on [`HarnessRunner`](crate::HarnessRunner) for the soundness
+/// caveats of that pattern.
+///
+/// This relies on implementation internals of the [`litebox`] core, namely that
+/// it does not duplicate and store the internal `'static` reference beyond the
+/// lifetime of the [`litebox::LiteBox`] struct and all the threads. This is
+/// acceptable for e2e tests running under Miri, as any double-frees or
+/// use-after-frees will become hard-errors in Miri immediately.
 pub struct HarnessPlatform {
-    /// Join handles for threads spawned via [`ThreadProvider::spawn_thread`] and the runner,
-    /// kept around so the runner can wait for them to finish.
+    /// Join handles for threads spawned via [`ThreadProvider::spawn_thread`]
+    /// and the runner.
+    ///
+    /// Kept around so the runner can wait for them to finish.
     spawned: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl HarnessPlatform {
-    /// Construct a new platform value. Most callers should use [`crate::HarnessRunner`]
-    /// rather than instantiating a platform directly.
-    pub fn new() -> Self {
+    /// Construct a new platform value.
+    ///
+    /// Most callers should use [`crate::HarnessRunner`] rather than
+    /// instantiating a platform directly; see this struct's documentation for
+    /// an explanation.
+    pub(crate) fn new() -> Self {
         Self {
             spawned: Mutex::new(Vec::new()),
         }
@@ -55,22 +68,15 @@ impl HarnessPlatform {
         }
     }
 
-    pub(crate) fn register_join_handle(&self, handle: std::thread::JoinHandle<()>) {
+    fn register_join_handle(&self, handle: std::thread::JoinHandle<()>) {
         self.spawned.lock().unwrap().push(handle);
-    }
-}
-
-impl Default for HarnessPlatform {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
 /// A [`RawMutex`] backed by an atomic plus a `(Mutex, Condvar)` interlock.
 ///
-/// Using `std`'s `Condvar` instead of spin-waiting keeps the implementation Miri-friendly:
-/// Miri can interpret `std` synchronization primitives, but spin loops would either hang or
-/// run extremely slowly under it.
+/// Designed to mimick a futex using synchronization primitives available in the
+/// Rust standard library.
 pub struct HarnessRawMutex {
     inner: AtomicU32,
     /// Interlock used to make the (atomic-load, condvar-wait) pair race-free against
@@ -178,7 +184,7 @@ pub(crate) fn with_current_thread_handle<R>(f: impl FnOnce() -> R) -> R {
     CURRENT_THREAD.with_borrow_mut(|slot| {
         assert!(
             slot.is_none(),
-            "nested harness thread bootstrap is not supported"
+            "can't nest threads!"
         );
         *slot = Some(handle);
     });
@@ -242,7 +248,7 @@ pub(crate) fn spawn_guest_thread(
                 // initial entry returns: the guest body either ran to completion (leaving
                 // `ctx.action == GuestAction::Exit`) or the shim asked us to terminate. In
                 // either case we just drop everything and let the thread exit.
-                debug_assert!(matches!(ctx.action, GuestAction::Exit));
+                assert!(matches!(ctx, ExecutionContext::Request(GuestRequest::Exit)));
             });
         })
         .expect("failed to spawn harness guest thread");

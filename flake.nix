@@ -47,6 +47,23 @@
           "rust-analyzer"
         ];
 
+        # A separate nightly toolchain providing `miri`, used for running
+        # Miri-based end-to-end tests of the LiteBox core (see the
+        # `litebox_e2e_harness` crate). Miri is only distributed on
+        # nightly, which is why we cannot satisfy this from `rustChannel`
+        # above (which tracks `rust-toolchain.toml`, currently pinned to
+        # stable).
+        #
+        # Use it via `nix develop .#miri` and then `cargo miri test
+        # -p litebox_e2e_harness`.
+        miriToolchain = fenix.packages.${system}.latest.withComponents [
+          "cargo"
+          "rustc"
+          "rust-std"
+          "rust-src"
+          "miri"
+        ];
+
         # Crane lib bound to the project toolchain, ready for future
         # `craneLib.buildPackage { ... }` invocations.
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -84,6 +101,20 @@
           LIBRARY_PATH = "${pkgs.glibc.static}/lib";
 
           # Required for rust-bindgen to find libclang.
+          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+        };
+
+        # Dev shell for running Miri on the harness (and any other crate).
+        # The nightly toolchain takes precedence on `PATH` over any host
+        # `cargo`. Enter via `nix develop .#miri`.
+        devShells.miri = pkgs.mkShell {
+          packages = with pkgs; [
+            miriToolchain
+            pkg-config
+            openssl
+          ];
+
+          LIBRARY_PATH = "${pkgs.glibc.static}/lib";
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
         };
 

@@ -788,3 +788,470 @@ pub enum DerivedKeyError<ShimKDFError> {
     #[error("this platform does not support reboot-persistent keys")]
     UnsupportedRebootPersistentKey,
 }
+
+// TODO: taken from TockOS, declare
+/// Equivalent of the Rust core library's
+/// [`SliceIndex`](core::slice::SliceIndex) type for [`UserSliceMut`].
+///
+/// This helper trait is used to abstract over indexing operators into user
+/// slices, and is used to "overload" the [`UserSliceMut::get`] method such
+/// that it can be called with multiple different indexing operators (a bare
+/// `usize`, a [`Range`], a [`RangeFrom`], etc.).
+///
+/// While we could re-use the core library's [`SliceIndex`](core::slice::SliceIndex)
+/// trait parameterized over our own [`UserSliceMut`] types, [`SliceIndex`]
+/// mandates methods that are undesirable here, such as panicking, unchecked,
+/// or `&mut`-reference-returning index operations. We also want to return
+/// owned accessor / sub-slice types (which themselves *carry* a reborrow of
+/// the parent slice), rather than direct references into the underlying
+/// memory. Hence this small vendored variant.
+///
+/// The [`Output`](Self::Output) type is a GAT so that the produced accessor
+/// or sub-slice can reborrow from the parent `UserSliceMut` for an arbitrary
+/// caller-chosen lifetime, exactly matching how `&mut [T]` indexing reborrows
+/// from `&mut self`.
+// TODO: seal trait
+pub trait UserSliceIndexMut<S: UserSliceMut + ?Sized> {
+    /// The reborrowed accessor or sub-slice produced by indexing.
+    ///
+    /// `Output` is `Sized` (in contrast to
+    /// [`SliceIndex::Output`](core::slice::SliceIndex::Output)), because we
+    /// allow returning owned accessor / sub-slice handles instead of bare Rust
+    /// references into the underlying memory. Implementations that operate on
+    /// references can define Output to be a sized reference.
+    type Output<'a>
+    where
+        S: 'a;
+
+    /// Borrow `slice` and return the indexed sub-value, or `None` if the
+    /// index is out of bounds. The returned value reborrows from `slice` for
+    /// the lifetime of the `&mut` borrow.
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError<A: core::error::Error> {
+    /// The copy operation could not be performed because of a bounds-check
+    /// error.
+    ///
+    /// No elements have been modified.
+    Bounds,
+
+    #[error(transparent)]
+    Access(#[from] A),
+}
+
+impl<A: core::error::Error> CopyError<A> {
+    /// # Panics
+    ///
+    /// TODO
+    pub fn panic_on_bounds_error(self) -> A {
+        match self {
+            CopyError::Bounds => panic!("CopyError::Bounds"),
+            Self::Access(a) => a,
+        }
+    }
+}
+
+/// A mutable slice over memory that the caller does *not* trust to behave
+/// like ordinary Rust-owned memory.
+///
+/// Key differences from `&mut [T]`:
+///
+/// - Does not hand out references to the underlying memory. Reads and writes
+///   instead use copy-in / copy-out semantics on the [`UserAccessMut`] accessor
+///   returned from indexing. This supports scenarios where a regular load/store
+///   instruction is insufficient (e.g. user/kernel boundary crossings) or where
+///   the memory may be concurrently mutated and no exclusive access can be
+///   obtained.
+/// - Does not provide panicking indexing operations.
+/// - Reports failures via an opaque [`AccessError`](Self::AccessError) type
+///   that is intended to be looped back to the entity which constructed the
+///   slice. Typical usecase: a shim creates a [`UserSliceMut`] over a userspace
+///   buffer; an underlying access fails because the page is not mapped; the
+///   shim translates its own error variant into the appropriate API/ABI-level
+///   error its userspace caller expects.
+pub trait UserSliceMut {
+    /// The element type of the slice.
+    type Elem: Copy;
+
+    /// Opaque error type returned by accesses through this slice and its
+    /// derived accessors / sub-slices.
+    type AccessError: core::error::Error;
+
+    /// Accessor handle to a single element, returned by indexing with a
+    /// `usize`.
+    ///
+    /// This is a GAT so the accessor reborrows from `&mut self` for a
+    /// caller-chosen lifetime, exactly like `&mut T` reborrowed from
+    /// `&mut [T]`.
+    type SingleElement<'a>: UserAccessMut<Elem = Self::Elem, AccessError = Self::AccessError>
+    where
+        Self: 'a;
+
+    /// Sub-slice handle, returned by indexing with a range type. Must itself
+    /// be a [`UserSliceMut`] over the same element and error types.
+    ///
+    /// This is a GAT so the sub-slice reborrows from `&mut self` for a
+    /// caller-chosen lifetime, exactly like `&mut [T]` reborrowed from a
+    /// parent `&mut [T]`.
+    type SubSlice<'a>: UserSliceMut<Elem = Self::Elem, AccessError = Self::AccessError>
+    where
+        Self: 'a;
+
+    /// Length of the slice, in elements.
+    fn len(&self) -> usize;
+
+    /// Whether the slice is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reborrow `self` and return an accessor to the element at `idx`, or
+    /// `None` if `idx` is out of bounds.
+    fn get_idx_mut(&mut self, idx: usize) -> Option<Self::SingleElement<'_>>;
+
+    /// Reborrow `self` and return the sub-slice `[start, end)`, or `None` if
+    /// the range is out of bounds. Callers must already have ensured
+    /// `start <= end`.
+    fn get_range_mut(&mut self, start: usize, end: usize) -> Option<Self::SubSlice<'_>>;
+
+    /// Split this slice into two disjoint sub-slices at `mid`, both
+    /// reborrowing from `self`. Returns `None` if `mid > self.len()`.
+    ///
+    /// This is the primitive that cannot be expressed by repeated
+    /// [`get_range_mut`](Self::get_range_mut) calls, since the borrow checker
+    /// would otherwise treat the two sub-slices as overlapping borrows of
+    /// `self`. Implementations are responsible for proving (typically via
+    /// `unsafe` internals identical to [`<[T]>::split_at_mut`](slice::split_at_mut))
+    /// that the two halves do not alias.
+    fn split_at_mut(&mut self, mid: usize) -> Option<(Self::SubSlice<'_>, Self::SubSlice<'_>)>;
+
+    /// Index into this slice with any supported [`UserSliceIndexMut`] (`usize`,
+    /// `Range<usize>`, `RangeFrom<usize>`, ...). Reborrows from `self`.
+    fn get_mut<I: UserSliceIndexMut<Self>>(&mut self, index: I) -> Option<I::Output<'_>> {
+        index.get_mut(self)
+    }
+
+    /// Copy data into this mutable slice.
+    ///
+    /// The two slices must be of equal length. Bounds checks are performed
+    /// before the copy operation is started, and no data will be modified in
+    /// case bounds checks fail.
+    ///
+    /// In case of an access error, the implementation may have modified an
+    /// arbitrary set of other elements in the slice before aborting.
+    fn copy_from_slice(&mut self, src: &[Self::Elem]) -> Result<(), CopyError<Self::AccessError>>;
+
+    /// Copy data from this slice into the destination slice.
+    ///
+    /// The two slices must be of equal length. Bounds checks are performed
+    /// before the copy operation is started, and no data will be modified in
+    /// case bounds checks fail.
+    ///
+    /// In case of an access error, the implementation may have modified an
+    /// arbitrary set of other elements in the destination slice before
+    /// aborting.
+    fn copy_to_slice(&mut self, dst: &mut [Self::Elem])
+    -> Result<(), CopyError<Self::AccessError>>;
+
+    /// Fill this slice from a chunked source via a caller-supplied scratch
+    /// buffer.
+    ///
+    /// This is the canonical bridge from APIs that require a real Rust
+    /// `&mut [Self::Elem]` (e.g. host-OS I/O entry points such as
+    /// [`StdioProvider::read_from_stdin`] or a 9P client) to a
+    /// [`UserSliceMut`] destination. The caller owns the scratch buffer
+    /// (usually a stack array) and supplies a closure that fills a prefix
+    /// of it; this method takes care of looping, sub-slicing the
+    /// destination, and propagating bounds / access errors uniformly.
+    ///
+    /// On each iteration, `read_chunk` is invoked with `(offset_into_self,
+    /// scratch_chunk)`, where `scratch_chunk` is a prefix of `scratch` no
+    /// longer than the number of elements still to fill. The closure must
+    /// return the number of elements it actually wrote (`<= scratch_chunk.len()`).
+    /// Those elements are then copied into the corresponding region of
+    /// `self`.
+    ///
+    /// The loop terminates when:
+    ///
+    /// - `self` has been filled (returns the total transferred);
+    /// - `read_chunk` returns `Ok(0)` (EOF);
+    /// - `read_chunk` returns `Ok(n)` with `n < scratch_chunk.len()` (short
+    ///   read; mirrors `read(2)` "no more data immediately available"
+    ///   semantics).
+    ///
+    /// Returns the total number of elements transferred, or
+    /// [`ChunkedCopyError`] on the first bounds / destination access /
+    /// source failure.
+    fn copy_from_chunked<'a, E>(
+        &'a mut self,
+        scratch: &mut [Self::Elem],
+        mut read_chunk: impl FnMut(usize, &mut [Self::Elem]) -> Result<usize, E>,
+    ) -> Result<usize, ChunkedCopyError<Self::AccessError, E>>
+    where
+        Self::SubSlice<'a>: Sized, // required to be receiving the SubSlice by value
+        E: core::error::Error,
+    {
+        if scratch.is_empty() {
+            // Defensive: an empty scratch would loop forever without making
+            // progress.
+            return Ok(0);
+        }
+        let total_len = self.len();
+        let mut transferred = 0;
+        while transferred < total_len {
+            let want = (total_len - transferred).min(scratch.len());
+            let got =
+                read_chunk(transferred, &mut scratch[..want]).map_err(ChunkedCopyError::Source)?;
+            debug_assert!(got <= want, "read_chunk overran the scratch buffer");
+            if got == 0 {
+                break;
+            }
+            self.get_range_mut(transferred, transferred + got)
+                .ok_or(ChunkedCopyError::Bounds)?
+                .copy_from_slice(&scratch[..got])
+                .map_err(|e| match e {
+                    CopyError::Bounds => ChunkedCopyError::Bounds,
+                    CopyError::Access(a) => ChunkedCopyError::Access(a),
+                })?;
+            transferred += got;
+            if got < want {
+                break;
+            }
+        }
+        Ok(transferred)
+    }
+}
+
+/// Blanket implementation to allow treating references to a [`UserSliceMut`] as
+/// a [`UserSliceMut`]:
+impl<U: ?Sized + UserSliceMut> UserSliceMut for &mut U {
+    type Elem = U::Elem;
+    type AccessError = U::AccessError;
+    type SingleElement<'b> = U::SingleElement<'b> where Self: 'b;
+    type SubSlice<'b> = U::SubSlice<'b> where Self: 'b;
+
+    fn len(&self) -> usize { (**self).len() }
+    fn get_idx_mut(&mut self, idx: usize) -> Option<Self::SingleElement<'_>> {
+        (**self).get_idx_mut(idx)
+    }
+    fn get_range_mut(&mut self, start: usize, end: usize) -> Option<Self::SubSlice<'_>> {
+        (**self).get_range_mut(start, end)
+    }
+    fn split_at_mut(&mut self, mid: usize) -> Option<(Self::SubSlice<'_>, Self::SubSlice<'_>)> {
+        (**self).split_at_mut(mid)
+    }
+    fn copy_from_slice(&mut self, src: &[Self::Elem]) -> Result<(), CopyError<Self::AccessError>> {
+        (**self).copy_from_slice(src)
+    }
+    fn copy_to_slice(&mut self, dst: &mut [Self::Elem])
+                     -> Result<(), CopyError<Self::AccessError>> {
+        (**self).copy_to_slice(dst)
+    }
+}
+
+/// Errors returned by [`UserSliceMut::copy_from_chunked`].
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkedCopyError<A: core::error::Error, E: core::error::Error> {
+    /// The destination slice was shorter than expected, or the chunk source
+    /// otherwise wrote past the requested length.
+    #[error("chunked copy: out of bounds")]
+    Bounds,
+    /// Writing the chunk into the destination [`UserSliceMut`] failed.
+    #[error("chunked copy: access failure on destination")]
+    Access(#[source] A),
+    /// The chunk source returned an error.
+    #[error("chunked copy: source returned an error")]
+    Source(#[source] E),
+}
+
+
+
+/// Accessor for a single element of a [`UserSliceMut`].
+///
+/// Provides fallible copy-in / copy-out access to one element of the
+/// underlying memory.
+pub trait UserAccessMut {
+    /// The element type being accessed.
+    type Elem: Copy;
+
+    /// Opaque error type returned by [`read`](Self::read) and
+    /// [`write`](Self::write).
+    type AccessError: core::error::Error;
+
+    /// Read (a copy of) the underlying value.
+    fn read(&self) -> Result<Self::Elem, Self::AccessError>;
+
+    /// Overwrite the underlying value.
+    fn write(&mut self, val: Self::Elem) -> Result<(), Self::AccessError>;
+}
+
+// --- Index-type implementations of `UserSliceIndexMut` ------------------------
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for usize {
+    type Output<'a>
+        = S::SingleElement<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        slice.get_idx_mut(self)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::Range<usize> {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        if self.start > self.end || self.end > slice.len() {
+            return None;
+        }
+        slice.get_range_mut(self.start, self.end)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::RangeFrom<usize> {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        let end = slice.len();
+        if self.start > end {
+            return None;
+        }
+        slice.get_range_mut(self.start, end)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::RangeTo<usize> {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        if self.end > slice.len() {
+            return None;
+        }
+        slice.get_range_mut(0, self.end)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::RangeFull {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        let end = slice.len();
+        slice.get_range_mut(0, end)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::RangeInclusive<usize> {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        let (&start, &end) = (self.start(), self.end());
+        // `start..=end` covers `[start, end]`; refuse if either bound is out
+        // of range or if `end + 1` would overflow.
+        if start > end || end >= slice.len() {
+            return None;
+        }
+        slice.get_range_mut(start, end + 1)
+    }
+}
+
+impl<S: UserSliceMut + ?Sized> UserSliceIndexMut<S> for core::ops::RangeToInclusive<usize> {
+    type Output<'a>
+        = S::SubSlice<'a>
+    where
+        S: 'a;
+
+    fn get_mut(self, slice: &mut S) -> Option<Self::Output<'_>> {
+        if self.end >= slice.len() {
+            return None;
+        }
+        slice.get_range_mut(0, self.end + 1)
+    }
+}
+
+// --- Compatibility impl for plain `&mut [T]` -------------------------------
+
+/// Accesses through a plain `&mut [T]` cannot fail (modulo bounds checking,
+/// which is performed by [`UserSliceMut`] itself). We use
+/// [`core::convert::Infallible`] as the `AccessError` so the error type is
+/// uninhabited — equivalent to the (still-unstable) `!` never type — yet
+/// already implements [`core::error::Error`].
+///
+/// The `SingleElement` / `SubSlice` GATs reborrow from `&mut self`, exactly
+/// matching how `&mut [T]` reborrows from `&mut &'_ mut [T]` in the standard
+/// library.
+impl<T: Copy> UserSliceMut for [T] {
+    type Elem = T;
+    type AccessError = core::convert::Infallible;
+    type SingleElement<'b> = &'b mut T where Self: 'b;
+    type SubSlice<'b> = &'b mut [T] where Self: 'b;
+
+    fn len(&self) -> usize {
+        <[T]>::len(self)
+    }
+
+    fn get_idx_mut(&mut self, idx: usize) -> Option<Self::SingleElement<'_>> {
+        <[T]>::get_mut(self, idx)
+    }
+
+    fn get_range_mut(&mut self, start: usize, end: usize) -> Option<Self::SubSlice<'_>> {
+        <[T]>::get_mut(self, start..end)
+    }
+
+    fn split_at_mut(&mut self, mid: usize) -> Option<(Self::SubSlice<'_>, Self::SubSlice<'_>)> {
+        if mid > <[T]>::len(self) {
+            return None;
+        }
+        Some(<[T]>::split_at_mut(self, mid))
+    }
+
+    fn copy_from_slice(&mut self, src: &[Self::Elem]) -> Result<(), CopyError<Self::AccessError>> {
+        if src.len() != <[T]>::len(self) {
+            return Err(CopyError::Bounds);
+        }
+        <[T]>::copy_from_slice(self, src);
+        Ok(())
+    }
+
+    fn copy_to_slice(
+        &mut self,
+        dst: &mut [Self::Elem],
+    ) -> Result<(), CopyError<Self::AccessError>> {
+        if dst.len() != <[T]>::len(self) {
+            return Err(CopyError::Bounds);
+        }
+        <[T]>::copy_from_slice(dst, self);
+        Ok(())
+    }
+}
+
+impl<T: Copy> UserAccessMut for &mut T {
+    type Elem = T;
+    type AccessError = core::convert::Infallible;
+
+    fn read(&self) -> Result<Self::Elem, Self::AccessError> {
+        Ok(**self)
+    }
+
+    fn write(&mut self, val: Self::Elem) -> Result<(), Self::AccessError> {
+        **self = val;
+        Ok(())
+    }
+}

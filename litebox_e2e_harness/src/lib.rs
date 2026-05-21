@@ -16,6 +16,7 @@
 //! concurrency-related soundness issues.
 
 pub mod context;
+pub mod kernel;
 pub mod platform;
 pub mod runner;
 pub mod shim;

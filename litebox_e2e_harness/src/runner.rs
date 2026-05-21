@@ -14,6 +14,7 @@ extern crate alloc;
 use litebox::LiteBox;
 
 use crate::context::{ExecutionContext, GuestApi};
+use crate::kernel::HarnessKernel;
 use crate::platform::{HarnessPlatform, spawn_guest_thread};
 use crate::shim::HarnessInitThread;
 
@@ -64,6 +65,11 @@ pub struct HarnessRunner {
     /// Wrapped in [`ManuallyDrop`] so [`Drop`] can enforce the right shutdown
     /// order: join all guest threads, drop the `LiteBox`, then drop the `Arc`.
     litebox: ManuallyDrop<LiteBox<HarnessPlatform>>,
+    /// "Kernel"-side state shared across every guest thread (file system, fd
+    /// table). Held in an [`Arc`] so each thread can keep its own clone alive
+    /// for the duration of its run; the runner asserts on shutdown that no
+    /// extra strong references survived.
+    kernel: ManuallyDrop<Arc<HarnessKernel>>,
 }
 
 impl HarnessRunner {
@@ -79,10 +85,12 @@ impl HarnessRunner {
         let platform_static: &'static HarnessPlatform = unsafe { &*Arc::as_ptr(&platform) };
 
         let litebox = LiteBox::new(platform_static);
+        let kernel = HarnessKernel::new(&litebox);
 
         Self {
             platform: ManuallyDrop::new(platform),
             litebox: ManuallyDrop::new(litebox),
+            kernel: ManuallyDrop::new(kernel),
         }
     }
 
@@ -100,11 +108,12 @@ impl HarnessRunner {
     /// via the platform) to finish.
     pub fn run<F>(&self, guest: F)
     where
-        F: FnOnce(&GuestApi) + Send + 'static,
+        F: for<'a> FnOnce(&GuestApi<'a>) + Send + 'static,
     {
         let ctx = ExecutionContext::start(guest);
         let init_thread = Box::new(HarnessInitThread {
             platform: Arc::clone(&self.platform),
+            kernel: Arc::clone(&self.kernel),
         });
         spawn_guest_thread(Arc::clone(&self.platform), init_thread, ctx);
         self.platform.join_all_spawned();
@@ -136,6 +145,17 @@ impl Drop for HarnessRunner {
         // SAFETY: `litebox` has not been dropped yet (`ManuallyDrop` only runs
         // `Drop` on explicit call) and we will not access it again.
         unsafe { ManuallyDrop::drop(&mut self.litebox) };
+
+        // SAFETY: `kernel` has not been taken yet and we will not access it
+        // again. Drop it after the `LiteBox` (which it internally holds a
+        // clone of) so that the `Arc::into_inner` check below operates on the
+        // final outstanding reference.
+        let kernel = unsafe { ManuallyDrop::take(&mut self.kernel) };
+        assert!(
+            Arc::into_inner(kernel).is_some(),
+            "HarnessRunner shutdown: extra strong references to HarnessKernel survived; \
+             a guest thread or GuestApi was leaked past shutdown."
+        );
 
         // SAFETY: `platform` has not been taken yet and we will not access it
         // again. See the "Unsoundness" comment on [`HarnessRunner`] for why

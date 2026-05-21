@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::marker::PhantomData;
 use std::sync::Mutex;
 
 extern crate alloc;
@@ -19,9 +20,86 @@ use litebox::fs::{
     Mode, OFlags,
     errors::{CloseError, OpenError, ReadError, WriteError},
 };
+use litebox::platform::trivial_providers::{TransparentConstPtr, TransparentMutPtr};
+use litebox::platform::{RawConstPointer, RawPointerProvider};
 use litebox::shim::EnterShim;
 
 use crate::platform::HarnessPlatform;
+
+/// Special `dirfd` value indicating that relative `openat(2)` paths should be
+/// resolved against the calling thread's current working directory.
+///
+/// Mirrors `litebox_common_linux::AT_FDCWD` / `libc::AT_FDCWD`.
+pub const AT_FDCWD: i32 = -100;
+
+/// A newtype wrapper around a guest-space raw pointer that conditionally
+/// implements [`Send`]/[`Sync`] based on the pointee type `T`.
+///
+/// The harness's [`HarnessPlatform`] exposes
+/// [`TransparentConstPtr`]/[`TransparentMutPtr`] as its raw pointer types.
+/// Those types carry only an exposed-provenance address (a `usize`) but also
+/// include a `PhantomData<*const T>` / `PhantomData<*mut T>` to track the
+/// pointee, which makes them `!Send + !Sync` by default. That's the right
+/// default for an in-process pointer, but the harness moves
+/// [`ExecutionContext`]s (and so [`Syscall`]s) across thread boundaries — the
+/// address itself is fine to send; pointee access on the receiving side is
+/// what should be gated on `T: Send/Sync`.
+///
+/// `UserPtr` re-asserts that contract: it is `Send` iff `T: Send`, and `Sync`
+/// iff `T: Sync`, regardless of the underlying pointer type `P`.
+#[repr(transparent)]
+pub struct UserPtr<P, T: ?Sized> {
+    inner: P,
+    _phantom: PhantomData<fn() -> T>,
+}
+
+impl<P: Copy, T: ?Sized> Clone for UserPtr<P, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P: Copy, T: ?Sized> Copy for UserPtr<P, T> {}
+
+impl<P: core::fmt::Debug, T: ?Sized> core::fmt::Debug for UserPtr<P, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("UserPtr").field(&self.inner).finish()
+    }
+}
+
+// SAFETY: `UserPtr` stores only a guest address; sending it across threads is
+// safe whenever sending the pointee is safe. Dereferencing on the receiving
+// thread is gated by the usual `T: Send`/`T: Sync` constraints, which are
+// re-imposed here.
+unsafe impl<P, T: Send + ?Sized> Send for UserPtr<P, T> {}
+unsafe impl<P, T: Sync + ?Sized> Sync for UserPtr<P, T> {}
+
+impl<P, T: ?Sized> UserPtr<P, T> {
+    pub const fn new(inner: P) -> Self {
+        Self {
+            inner,
+            _phantom: PhantomData,
+        }
+    }
+
+    pub fn into_inner(self) -> P {
+        self.inner
+    }
+}
+
+impl<P: Copy, T: ?Sized> UserPtr<P, T> {
+    pub fn get(self) -> P {
+        self.inner
+    }
+}
+
+/// Read-only guest pointer, mirroring the
+/// `<Platform as RawPointerProvider>::RawConstPointer<T>` alias used by
+/// `litebox_shim_linux` (and `litebox_common_linux::SyscallRequest`).
+pub type UserConstPtr<T> = UserPtr<<HarnessPlatform as RawPointerProvider>::RawConstPointer<T>, T>;
+/// Writable guest pointer, mirroring the
+/// `<Platform as RawPointerProvider>::RawMutPointer<T>` alias used by
+/// `litebox_shim_linux`.
+pub type UserMutPtr<T> = UserPtr<<HarnessPlatform as RawPointerProvider>::RawMutPointer<T>, T>;
 
 /// The harness execution context.
 ///
@@ -81,33 +159,35 @@ pub enum GuestRequest {
 
 /// A Linux-like system call request.
 ///
-/// Pointers are carried as exposed-provenance `usize` addresses, mirroring the
-/// way a real platform receives them in registers. The shim wraps them in
-/// [`litebox::platform::trivial_providers::TransparentConstPtr`] /
-/// [`litebox::platform::trivial_providers::TransparentMutPtr`] before
-/// dereferencing.
+/// The variants mirror the shape of
+/// [`litebox_common_linux::SyscallRequest`](https://docs.rs/litebox_common_linux):
+/// pointers are carried as the harness platform's typed raw-pointer types
+/// (wrapped in [`UserPtr`] so the request remains `Send`/`Sync` across guest
+/// threads), not as bare `usize` addresses. This lets the harness serve as a
+/// soundness stand-in for real shims like `litebox_shim_linux`.
 #[derive(Debug)]
 pub enum Syscall {
-    /// `open(path, flags, mode)`.
-    Open {
-        path_addr: usize,
-        path_len: usize,
+    /// `openat(dirfd, pathname, flags, mode)`. `pathname` points at a
+    /// NUL-terminated byte string in guest memory.
+    Openat {
+        dirfd: i32,
+        pathname: UserConstPtr<i8>,
         flags: OFlags,
         mode: Mode,
     },
     /// `close(fd)`.
     Close { fd: i32 },
-    /// `read(fd, buf, len)`.
+    /// `read(fd, buf, count)`.
     Read {
         fd: i32,
-        buf_addr: usize,
-        len: usize,
+        buf: UserMutPtr<u8>,
+        count: usize,
     },
-    /// `write(fd, buf, len)`.
+    /// `write(fd, buf, count)`.
     Write {
         fd: i32,
-        buf_addr: usize,
-        len: usize,
+        buf: UserConstPtr<u8>,
+        count: usize,
     },
 }
 
@@ -121,7 +201,7 @@ pub enum PlatformResponse {
 /// The result of a [`Syscall`], mirroring its variants.
 #[derive(Debug)]
 pub enum SyscallResult {
-    Open(Result<i32, OpenError>),
+    Openat(Result<i32, OpenError>),
     Close(Result<(), CloseError>),
     Read(Result<usize, ReadError>),
     Write(Result<usize, WriteError>),
@@ -223,32 +303,29 @@ impl<'shim> GuestApi<'shim> {
         unsafe { self.platform.spawn_thread(&parent_ctx, init_thread) }
     }
 
-    /// `open(path, flags, mode)` — issue an `Open` system call.
+    /// `openat(AT_FDCWD, path, flags, mode)` — issue an `Openat` system call.
     ///
-    /// `path` is a `*const u8` / length pair (no NUL terminator required),
-    /// mirroring the way a real syscall passes arguments through registers.
-    /// The pointer must point to at least `path_len` readable bytes of valid
-    /// UTF-8.
+    /// `path` must point to a NUL-terminated byte string in guest memory,
+    /// matching the way a real Linux `openat(2)` syscall receives its
+    /// `pathname` argument. The shim recovers it via
+    /// [`RawConstPointer::to_cstring`].
     ///
     /// # Panics
     ///
     /// Panics if the shim produces an unexpected response variant, which
     /// would be a harness-internal bug.
-    pub fn open(
-        &self,
-        path: *const u8,
-        path_len: usize,
-        flags: OFlags,
-        mode: Mode,
-    ) -> Result<i32, OpenError> {
-        match self.syscall(Syscall::Open {
-            path_addr: path.expose_provenance(),
-            path_len,
+    pub fn open(&self, path: *const u8, flags: OFlags, mode: Mode) -> Result<i32, OpenError> {
+        let pathname = UserConstPtr::<i8>::new(TransparentConstPtr::<i8>::from_usize(
+            path.expose_provenance(),
+        ));
+        match self.syscall(Syscall::Openat {
+            dirfd: AT_FDCWD,
+            pathname,
             flags,
             mode,
         }) {
-            SyscallResult::Open(r) => r,
-            other => panic!("expected SyscallResult::Open, got {other:?}"),
+            SyscallResult::Openat(r) => r,
+            other => panic!("expected SyscallResult::Openat, got {other:?}"),
         }
     }
 
@@ -265,9 +342,9 @@ impl<'shim> GuestApi<'shim> {
         }
     }
 
-    /// `read(fd, buf, len)` — issue a `Read` system call.
+    /// `read(fd, buf, count)` — issue a `Read` system call.
     ///
-    /// `buf` must point to at least `len` writable bytes. Taking a raw
+    /// `buf` must point to at least `count` writable bytes. Taking a raw
     /// pointer/length pair (rather than a `&mut [u8]`) lets guest threads
     /// share buffers under their own synchronization discipline, which is
     /// useful for exercising race conditions inside the LiteBox core.
@@ -276,20 +353,18 @@ impl<'shim> GuestApi<'shim> {
     ///
     /// Panics if the shim produces an unexpected response variant, which
     /// would be a harness-internal bug.
-    pub fn read(&self, fd: i32, buf: *mut u8, len: usize) -> Result<usize, ReadError> {
-        match self.syscall(Syscall::Read {
-            fd,
-            buf_addr: buf.expose_provenance(),
-            len,
-        }) {
+    pub fn read(&self, fd: i32, buf: *mut u8, count: usize) -> Result<usize, ReadError> {
+        let buf =
+            UserMutPtr::<u8>::new(TransparentMutPtr::<u8>::from_usize(buf.expose_provenance()));
+        match self.syscall(Syscall::Read { fd, buf, count }) {
             SyscallResult::Read(r) => r,
             other => panic!("expected SyscallResult::Read, got {other:?}"),
         }
     }
 
-    /// `write(fd, buf, len)` — issue a `Write` system call.
+    /// `write(fd, buf, count)` — issue a `Write` system call.
     ///
-    /// `buf` must point to at least `len` readable bytes. Taking a raw
+    /// `buf` must point to at least `count` readable bytes. Taking a raw
     /// pointer/length pair (rather than a `&[u8]`) lets guest threads share
     /// buffers under their own synchronization discipline, which is useful
     /// for exercising race conditions inside the LiteBox core.
@@ -298,12 +373,11 @@ impl<'shim> GuestApi<'shim> {
     ///
     /// Panics if the shim produces an unexpected response variant, which
     /// would be a harness-internal bug.
-    pub fn write(&self, fd: i32, buf: *const u8, len: usize) -> Result<usize, WriteError> {
-        match self.syscall(Syscall::Write {
-            fd,
-            buf_addr: buf.expose_provenance(),
-            len,
-        }) {
+    pub fn write(&self, fd: i32, buf: *const u8, count: usize) -> Result<usize, WriteError> {
+        let buf = UserConstPtr::<u8>::new(TransparentConstPtr::<u8>::from_usize(
+            buf.expose_provenance(),
+        ));
+        match self.syscall(Syscall::Write { fd, buf, count }) {
             SyscallResult::Write(r) => r,
             other => panic!("expected SyscallResult::Write, got {other:?}"),
         }

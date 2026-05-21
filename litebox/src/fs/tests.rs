@@ -52,7 +52,7 @@ mod in_mem {
                 .expect("Failed to open file");
             let mut buffer = vec![0; data.len()];
             let bytes_read = fs
-                .read(&fd, &mut buffer, None)
+                .read(&fd, &mut buffer[..], None)
                 .expect("Failed to read from file");
             assert_eq!(bytes_read, data.len());
             assert_eq!(&buffer, data);
@@ -77,7 +77,7 @@ mod in_mem {
 
         let mut buffer = [0];
         assert!(matches!(
-            fs.read(&fd, &mut buffer, None),
+            fs.read(&fd, &mut buffer[..], None),
             Err(crate::fs::errors::ReadError::NotForReading)
         ));
         fs.close(&fd).expect("Failed to close file");
@@ -184,7 +184,7 @@ mod in_mem {
             .expect("Failed to open file");
         let mut buffer = vec![0; data.len()];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         let bytes_read2 = fs
             .read(&fd, &mut buffer[2..], Some(2))
@@ -502,9 +502,9 @@ mod in_mem {
             .expect("Failed to open existing file with O_EXCL (without O_CREAT)");
 
         // Verify we can read the data
-        let mut buffer = vec![0; 9];
+        let mut buffer = [0; 9];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test data");
         fs.close(&fd).expect("Failed to close file");
@@ -554,7 +554,7 @@ mod in_mem {
             .expect("Failed to open file for reading");
         let mut buffer = vec![0; initial_data.len()];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read initial content");
         assert_eq!(bytes_read, initial_data.len());
         assert_eq!(&buffer, initial_data);
@@ -577,7 +577,7 @@ mod in_mem {
             .expect("Failed to open file for verification");
         let mut buffer = vec![0; initial_data.len()];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read after truncation");
         assert_eq!(bytes_read, new_data.len());
         assert_eq!(&buffer[..bytes_read], new_data);
@@ -598,9 +598,9 @@ mod in_mem {
             .expect("Failed to open file with O_TRUNC | O_RDWR");
 
         // File should be empty after truncation
-        let mut buffer = vec![0; 100];
+        let mut buffer = [0; 100];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from truncated file");
         assert_eq!(bytes_read, 0);
 
@@ -612,7 +612,7 @@ mod in_mem {
         fs.seek(&fd, 0, crate::fs::SeekWhence::RelativeToBeginning)
             .expect("Failed to seek to beginning");
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read after write");
         assert_eq!(bytes_read, test_data.len());
         assert_eq!(&buffer[..bytes_read], test_data);
@@ -660,7 +660,7 @@ mod in_mem {
         fs.seek(&fd, 0, SeekWhence::RelativeToBeginning)
             .expect("seek failed");
         let mut buf = [0u8; 16];
-        let n = fs.read(&fd, &mut buf, None).expect("read failed");
+        let n = fs.read(&fd, &mut buf[..], None).expect("read failed");
         assert_eq!(n, 6, "file length should be 6 after writes");
         assert_eq!(&buf[..n], b"Xbcdef", "file content mismatch");
 
@@ -669,7 +669,7 @@ mod in_mem {
         fs.seek(&fd, 0, SeekWhence::RelativeToBeginning)
             .expect("seek 2 failed");
         let mut buf2 = [0u8; 16];
-        let n2 = fs.read(&fd, &mut buf2, None).expect("read 2 failed");
+        let n2 = fs.read(&fd, &mut buf2[..], None).expect("read 2 failed");
         assert_eq!(n2, 8);
         assert_eq!(&buf2[..n2], b"Xbcdef12");
 
@@ -709,9 +709,9 @@ mod in_mem {
         let fd = fs
             .open(path, OFlags::RDONLY, Mode::empty())
             .expect("Failed to open file for reading");
-        let mut buffer = vec![0; 11];
+        let mut buffer = [0; 11];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 11);
         assert_eq!(&buffer[..bytes_read], b"Hello World");
@@ -757,9 +757,9 @@ mod in_mem {
         let fd = fs
             .open(path, OFlags::RDONLY, Mode::empty())
             .expect("Failed to open file for reading");
-        let mut buffer = vec![0; 20];
+        let mut buffer = [0; 20];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 9);
         assert_eq!(&buffer[..bytes_read], b"ABCDEF123");
@@ -793,9 +793,9 @@ mod in_mem {
             .expect("Failed to open file with O_RDWR | O_APPEND");
 
         // Read should work normally from the beginning
-        let mut buffer = vec![0; 10];
+        let mut buffer = [0; 10];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 5);
         assert_eq!(&buffer[..bytes_read], b"Hello");
@@ -811,9 +811,9 @@ mod in_mem {
         // Seek to beginning and read the whole file
         fs.seek(&fd, 0, SeekWhence::RelativeToBeginning)
             .expect("Seek failed");
-        let mut buffer = vec![0; 20];
+        let mut buffer = [0; 20];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 11);
         assert_eq!(&buffer[..bytes_read], b"Hello World");
@@ -852,9 +852,9 @@ mod in_mem {
         let fd = fs
             .open(path, OFlags::RDONLY, Mode::empty())
             .expect("Failed to open file for reading");
-        let mut buffer = vec![0; 10];
+        let mut buffer = [0; 10];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 6);
         assert_eq!(&buffer[..bytes_read], b"ABXXEF");
@@ -900,9 +900,9 @@ mod in_mem {
         let fd = fs
             .open(path, OFlags::RDONLY, Mode::empty())
             .expect("Failed to open file for reading");
-        let mut buffer = vec![0; 20];
+        let mut buffer = [0; 20];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(bytes_read, 10);
         assert_eq!(&buffer[..bytes_read], b"NewContent");
@@ -930,7 +930,7 @@ mod tar_ro {
             .expect("Failed to open file");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"testfoo\n");
         fs.close(&fd).expect("Failed to close file");
@@ -939,7 +939,7 @@ mod tar_ro {
             .expect("Failed to open file");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test bar baz\n");
         fs.close(&fd).expect("Failed to close file");
@@ -1088,7 +1088,7 @@ mod layered {
             .expect("Failed to open file");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"testfoo\n");
         let stat = fs.fd_file_status(&fd).expect("Failed to fd file stat");
@@ -1105,7 +1105,7 @@ mod layered {
             .expect("Failed to open file");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test bar baz\n");
         let stat = fs.fd_file_status(&fd).expect("Failed to fd file stat");
@@ -1169,7 +1169,7 @@ mod layered {
         let mut buffer = vec![0; 1024];
 
         let bytes_read = fs
-            .read(&fd1, &mut buffer, None)
+            .read(&fd1, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"testfoo\n");
 
@@ -1179,7 +1179,7 @@ mod layered {
         fs.seek(&fd1, 0, crate::fs::SeekWhence::RelativeToBeginning)
             .expect("Failed to seek to start");
         let bytes_read = fs
-            .read(&fd1, &mut buffer, None)
+            .read(&fd1, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"shareoo\n");
 
@@ -1217,10 +1217,10 @@ mod layered {
             .open("foo", OFlags::WRONLY, Mode::RWXU)
             .expect("Failed to open file");
 
-        let mut buffer = vec![0; 4];
+        let mut buffer = [0; 4];
 
         let bytes_read = fs
-            .read(&fd1, &mut buffer, None)
+            .read(&fd1, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test");
 
@@ -1228,7 +1228,7 @@ mod layered {
             .expect("Failed to write to file");
 
         let bytes_read = fs
-            .read(&fd1, &mut buffer, None)
+            .read(&fd1, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"eoo\n");
 
@@ -1250,11 +1250,11 @@ mod layered {
             .open("foo", OFlags::RDONLY, Mode::RWXU)
             .expect("Failed to open file");
 
-        let mut buffer = vec![0; 4];
+        let mut buffer = [0; 4];
 
         // The file exists, and is readable
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test");
 
@@ -1263,7 +1263,7 @@ mod layered {
 
         // This should not really impact the readability; file is fine.
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"foo\n");
 
@@ -1381,11 +1381,11 @@ mod layered {
         let fd = fs
             .open("foo", OFlags::RDWR | OFlags::CREAT, Mode::RWXU)
             .expect("Failed to open file");
-        let mut buffer = vec![0; 4];
+        let mut buffer = [0; 4];
 
         // The file exists, and is readable
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from file");
         assert_eq!(&buffer[..bytes_read], b"test");
     }
@@ -1568,9 +1568,9 @@ mod layered {
         let fd = fs
             .open("foo", OFlags::RDONLY, Mode::empty())
             .expect("Failed to open recreated file");
-        let mut buffer = vec![0; 15];
+        let mut buffer = [0; 15];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from recreated file");
         assert_eq!(&buffer[..bytes_read], b"new foo content");
         fs.close(&fd).expect("Failed to close recreated file");
@@ -1679,7 +1679,7 @@ mod layered {
             .expect("Failed to open bar/test for reading");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from bar/test");
         assert_eq!(&buffer[..bytes_read], data);
         fs.close(&fd).expect("Failed to close file");
@@ -1727,7 +1727,7 @@ mod layered {
             .expect("Failed to open bar/baz for reading");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read from bar/baz");
 
         assert_eq!(&buffer[..bytes_read], data);
@@ -1767,7 +1767,7 @@ mod layered {
         // File should be truncated (empty)
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read file");
         assert_eq!(bytes_read, 0);
 
@@ -1782,7 +1782,7 @@ mod layered {
             .expect("Failed to reopen file");
         let mut buffer = vec![0; 1024];
         let bytes_read = fs
-            .read(&fd, &mut buffer, None)
+            .read(&fd, &mut buffer[..], None)
             .expect("Failed to read file");
         assert_eq!(&buffer[..bytes_read], b"new content");
         fs.close(&fd).expect("Failed to close file");
@@ -1940,7 +1940,6 @@ mod stdio {
     use crate::LiteBox;
     use crate::fs::{FileSystem as _, Mode, OFlags};
     use crate::platform::mock::MockPlatform;
-    use alloc::vec;
     extern crate std;
 
     #[test]
@@ -1980,9 +1979,9 @@ mod stdio {
         let fd_stdin = fs
             .open("/dev/stdin", OFlags::RDONLY, Mode::empty())
             .expect("Failed to open /dev/stdin");
-        let mut buffer = vec![0; 13];
+        let mut buffer = [0; 13];
         let bytes_read = fs
-            .read(&fd_stdin, &mut buffer, None)
+            .read(&fd_stdin, &mut buffer[..], None)
             .expect("Failed to read from /dev/stdin");
         assert_eq!(bytes_read, 13);
         assert_eq!(&buffer, b"Hello, stdin!");
@@ -2064,7 +2063,7 @@ mod layered_stdio {
             .expect("Failed to open /dev/stdin");
         let mut buffer = vec![0; 1024];
         let bytes_read = layered_fs
-            .read(&fd_stdin, &mut buffer, None)
+            .read(&fd_stdin, &mut buffer[..], None)
             .expect("Failed to read from /dev/stdin");
         assert_eq!(&buffer[..bytes_read], b"Hello, layered stdin!");
         layered_fs

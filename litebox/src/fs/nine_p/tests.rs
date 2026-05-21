@@ -216,7 +216,7 @@ fn test_nine_p_create_and_read_file() {
         .expect("failed to open file for reading via 9P");
 
     let mut buf = alloc::vec![0u8; 256];
-    let bytes_read = fs.read(&fd, &mut buf, None).expect("failed to read via 9P");
+    let bytes_read = fs.read(&fd, &mut buf[..], None).expect("failed to read via 9P");
     assert_eq!(&buf[..bytes_read], data);
 
     fs.close(&fd).expect("failed to close file");
@@ -374,7 +374,7 @@ fn test_nine_p_seek_and_partial_read() {
 
     // Read from offset 5 → should get "FGHIJ"
     let mut buf = alloc::vec![0u8; 10];
-    let n = fs.read(&fd, &mut buf, None).expect("failed to read");
+    let n = fs.read(&fd, &mut buf[..], None).expect("failed to read");
     assert_eq!(&buf[..n], b"FGHIJ");
 
     fs.close(&fd).unwrap();
@@ -423,7 +423,7 @@ fn test_nine_p_host_files_visible() {
         .open("/host_file.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open host file via 9P");
     let mut buf = alloc::vec![0u8; 256];
-    let n = fs.read(&fd, &mut buf, None).unwrap();
+    let n = fs.read(&fd, &mut buf[..], None).unwrap();
     assert_eq!(&buf[..n], b"from host");
     fs.close(&fd).unwrap();
 
@@ -570,7 +570,7 @@ fn test_nine_p_broken_read() {
         .expect("open should succeed before break");
 
     let mut buf = alloc::vec![0u8; 64];
-    let result = fs.read(&fd, &mut buf, None);
+    let result = fs.read(&fd, &mut buf[..], None);
     assert!(matches!(result, Err(ReadError::Io)));
 }
 
@@ -747,7 +747,7 @@ fn test_nine_p_deep_path_walk() {
         .open(&*file_path, OFlags::RDONLY, Mode::empty())
         .expect("failed to open file in deep path");
     let mut buf = alloc::vec![0u8; 64];
-    let n = fs.read(&fd, &mut buf, None).unwrap();
+    let n = fs.read(&fd, &mut buf[..], None).unwrap();
     assert_eq!(&buf[..n], b"deep content");
     fs.close(&fd).unwrap();
 
@@ -965,7 +965,7 @@ fn test_nine_p_explicit_offset_read_write() {
     // Read 5 bytes at explicit offset 5 → "BBBBB"
     let mut buf = alloc::vec![0u8; 5];
     let n = fs
-        .read(&fd, &mut buf, Some(5))
+        .read(&fd, &mut buf[..], Some(5))
         .expect("explicit offset read failed");
     assert_eq!(n, 5);
     assert_eq!(&buf[..n], b"BBBBB");
@@ -973,7 +973,7 @@ fn test_nine_p_explicit_offset_read_write() {
     // fd offset should still be 0 (explicit offset doesn't change it)
     // Read using implicit offset → should start at 0
     let mut buf = alloc::vec![0u8; 11];
-    let n = fs.read(&fd, &mut buf, None).expect("implicit read failed");
+    let n = fs.read(&fd, &mut buf[..], None).expect("implicit read failed");
     assert_eq!(&buf[..n], b"AAAAABBBBBC");
 
     fs.close(&fd).unwrap();

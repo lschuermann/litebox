@@ -1358,7 +1358,7 @@ impl<FS: ShimFS> Task<FS> {
             )?;
             let mut header = [0u8; SHEBANG_MAX_LINE];
             let files = self.files.borrow();
-            let n = match files.fs.read(&file, &mut header, Some(0)) {
+            let n = match files.fs.read(&file, &mut header[..], Some(0)) {
                 Ok(n) => n,
                 Err(e) => {
                     let _ = files.fs.close(&file);

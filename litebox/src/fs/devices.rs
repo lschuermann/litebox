@@ -17,7 +17,7 @@ use crate::{
         },
     },
     path::Arg,
-    platform::{StdioOutStream, StdioReadError, StdioWriteError},
+    platform::{StdioOutStream, StdioWriteError, UserSliceMut},
 };
 
 /// Block size for stdio devices
@@ -219,10 +219,10 @@ impl<
         Ok(())
     }
 
-    fn read(
+    fn read<B: UserSliceMut<Elem = u8>>(
         &self,
-        fd: &FileFd<Platform>,
-        buf: &mut [u8],
+        fd: &crate::fd::TypedFd<Self>,
+        mut buf: B,
         offset: Option<usize>,
     ) -> Result<usize, ReadError> {
         match &self
@@ -241,20 +241,35 @@ impl<
                 return Ok(0);
             }
             Device::URandom => {
-                self.litebox.x.platform.fill_bytes_crng(buf);
+                // TODO: map `B::AccessError` to a dedicated `ReadError`
+                // variant once one exists; for now any access failure
+                // surfaces as `Io`.
+                self.litebox
+                    .x
+                    .platform
+                    .fill_bytes_crng(&mut buf)
+                    .map_err(|_| ReadError::Io)?;
                 return Ok(buf.len());
             }
         }
         if offset.is_some() {
             unimplemented!()
         }
-        self.litebox
-            .x
-            .platform
-            .read_from_stdin(buf)
-            .map_err(|e| match e {
-                StdioReadError::Closed => unimplemented!(),
-            })
+        // `read_from_stdin` requires a real `&mut [u8]` (host-addressable
+        // memory). Bridge via `UserSliceMut::copy_from_chunked` with a
+        // stack-sized scratch buffer.
+        // TODO: map `B::AccessError` to a dedicated `ReadError` variant once
+        // one exists; for now any access failure surfaces as `Io`.
+        let mut scratch = [0u8; 4096];
+        buf.copy_from_chunked(&mut scratch, |_off, dst| {
+            self.litebox.x.platform.read_from_stdin(dst)
+        })
+        .map_err(|e| match e {
+            crate::platform::ChunkedCopyError::Source(crate::platform::StdioReadError::Closed) => {
+                unimplemented!()
+            }
+            _ => ReadError::Io,
+        })
     }
 
     fn write(

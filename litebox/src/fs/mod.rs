@@ -5,6 +5,7 @@
 
 use crate::fd::{FdEnabledSubsystem, TypedFd};
 use crate::path;
+use crate::platform::UserSliceMut;
 
 use alloc::vec::Vec;
 use bitflags::bitflags;
@@ -64,12 +65,13 @@ pub trait FileSystem: private::Sealed + FdEnabledSubsystem {
     /// If `offset` is None, the read will start at the current file offset and update the file offset
     /// to the end of the read.
     /// If `offset` is Some, the file offset is not changed.
-    fn read(
+    fn read<B: UserSliceMut<Elem = u8>>(
         &self,
         fd: &TypedFd<Self>,
-        buf: &mut [u8],
+        buf: B,
         offset: Option<usize>,
     ) -> Result<usize, ReadError>;
+    // //     ) -> Result<usize, Result<B::Error, ReadError>>;
 
     /// Write from a buffer to a file descriptor at `offset`
     ///

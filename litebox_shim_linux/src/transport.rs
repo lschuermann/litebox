@@ -307,7 +307,7 @@ mod tests {
             .expect("failed to open file for reading");
 
         let mut buf = alloc::vec![0u8; 256];
-        let n = fs.read(&fd, &mut buf, None).expect("failed to read via 9P");
+        let n = fs.read(&fd, &mut buf[..], None).expect("failed to read via 9P");
         assert_eq!(&buf[..n], data);
         fs.close(&fd).expect("failed to close file");
     }
@@ -334,7 +334,7 @@ mod tests {
             .open("/host_file.txt", OFlags::RDONLY, Mode::empty())
             .expect("failed to open host file via 9P");
         let mut buf = alloc::vec![0u8; 256];
-        let n = fs.read(&fd, &mut buf, None).unwrap();
+        let n = fs.read(&fd, &mut buf[..], None).unwrap();
         assert_eq!(&buf[..n], b"from host");
         fs.close(&fd).unwrap();
 

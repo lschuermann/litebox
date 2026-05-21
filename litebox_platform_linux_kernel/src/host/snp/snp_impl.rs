@@ -9,7 +9,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use litebox::utils::ReinterpretUnsignedExt as _;
+use litebox::{platform::{ChunkedCopyError, UserSliceMut}, utils::ReinterpretUnsignedExt as _};
 use litebox::utils::TruncateExt as _;
 use litebox_common_linux::CloneFlags;
 
@@ -577,16 +577,27 @@ impl HostInterface for HostSnpInterface {
 }
 
 impl litebox::platform::CrngProvider for SnpLinuxKernel {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
+    fn fill_bytes_crng<B: UserSliceMut<Elem = u8> + ?Sized>(&self, buf: &mut B) -> Result<(), B::AccessError>{
         // FIXME: call into the trusted host to get random bytes.
         static RANDOM: spin::mutex::SpinMutex<litebox::utils::rng::FastRng> =
             spin::mutex::SpinMutex::new(litebox::utils::rng::FastRng::new_from_seed(
                 core::num::NonZeroU64::new(0x4d595df4d0f33173).unwrap(),
             ));
         let mut random = RANDOM.lock();
-        for b in buf.chunks_mut(8) {
-            b.copy_from_slice(&random.next_u64().to_ne_bytes()[..b.len()]);
-        }
+        // TODO: this should be a "copy_from_chunked_exact" that promises that
+        // it always uses the exact chunk size buffer. Other implementations may
+        // provide larger or smaller buffers at their discretion if that leads
+        // to a more efficient implementation.
+        buf.copy_from_chunked(&mut [0; 8], |len, copy_buf| {
+            copy_buf.copy_from_slice(&random.next_u64().to_ne_bytes()[..]);
+            // We may have copied more than len, but that's OK, just ignore
+            // those bytes in the temporary buffer.
+            Ok(len)
+        }).map(|_| ()).map_err(|e: ChunkedCopyError<B::AccessError, core::convert::Infallible>| match e {
+            ChunkedCopyError::Bounds => panic!("SnpLinuxKernel::fill_bytes_crng bounds invariant"),
+            ChunkedCopyError::Source(infallible) => match infallible {},
+            ChunkedCopyError::Access(a) => a,
+        })
     }
 }
 

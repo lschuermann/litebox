@@ -603,10 +603,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         Ok(())
     }
 
-    fn read(
+    fn read<B: crate::platform::UserSliceMut<Elem = u8>>(
         &self,
         fd: &FileFd<Platform, T>,
-        buf: &mut [u8],
+        mut buf: B,
         offset: Option<usize>,
     ) -> Result<usize, super::errors::ReadError> {
         // Extract fid and current offset, releasing the descriptor table lock
@@ -624,7 +624,23 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
             None => current_offset,
         };
 
-        let bytes_read = self.client.read(fid, read_offset as u64, buf)?;
+        // The 9P client needs a real `&mut [u8]` to receive wire data, so we
+        // stage through a stack-sized scratch buffer (a single page) and let
+        // `UserSliceMut::copy_from_chunked` handle the loop + per-chunk copy
+        // into the caller's user slice. The 9P transport already caps each
+        // request at `msize - IOHDRSZ`, so chunking at 4 KiB does not regress
+        // performance noticeably.
+        // TODO: map `B::AccessError` to a dedicated `ReadError` variant once
+        // one exists; for now any access failure surfaces as `Io`.
+        let mut scratch = [0u8; 4096];
+        let bytes_read = buf
+            .copy_from_chunked(&mut scratch, |off, dst| {
+                self.client.read(fid, (read_offset + off) as u64, dst)
+            })
+            .map_err(|e| match e {
+                crate::platform::ChunkedCopyError::Source(e) => super::errors::ReadError::from(e),
+                _ => super::errors::ReadError::Io,
+            })?;
 
         // Update offset if not using explicit offset
         if offset.is_none() {

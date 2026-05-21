@@ -315,15 +315,22 @@ impl StdioProvider for MockPlatform {
 }
 
 impl CrngProvider for MockPlatform {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
+    fn fill_bytes_crng<B: UserSliceMut<Elem = u8> + ?Sized>(
+        &self,
+        buf: &mut B,
+    ) -> Result<(), B::AccessError> {
         let mut random = self.random.lock().unwrap();
         let mut off = 0;
         while off < buf.len() {
             let bytes = random.next_u64();
             let max = core::cmp::min(buf.len() - off, 8);
-            buf[off..off + max].copy_from_slice(&bytes.to_ne_bytes()[..max]);
+            buf.get_mut(off..off + max)
+                .unwrap()
+                .copy_from_slice(&bytes.to_ne_bytes()[..max])
+                .map_err(CopyError::panic_on_bounds_error)?;
             off += max;
         }
+        Ok(())
     }
 }
 

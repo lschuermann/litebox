@@ -221,7 +221,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Upper: super::FileSystem, Lower:
         let mut upper_fd = None;
         let mut temp_buf = [0u8; 4096];
         loop {
-            match self.lower.read(&lower_fd, &mut temp_buf, None) {
+            match self.lower.read(&lower_fd, &mut temp_buf[..], None) {
                 Ok(size) => {
                     if upper_fd.is_none() {
                         // We are here the first time around, and did not error out, yay! We can
@@ -726,10 +726,10 @@ impl<
         }
     }
 
-    fn read(
+    fn read<B: crate::platform::UserSliceMut<Elem = u8>>(
         &self,
         fd: &FileFd<Platform, Upper, Lower>,
-        buf: &mut [u8],
+        buf: B,
         offset: Option<usize>,
     ) -> Result<usize, ReadError> {
         // Since a write to a lower-level file upgrades the underlying entry out completely to an

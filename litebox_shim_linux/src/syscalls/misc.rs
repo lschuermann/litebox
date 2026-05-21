@@ -23,7 +23,7 @@ impl<FS: ShimFS> Task<FS> {
         // Linux guarantees at least 256 bytes of randomness per call before
         // checking for interrupts.
         const KBUF_LEN: usize = 256;
-        let mut kbuf = [0; KBUF_LEN];
+        let mut kbuf = [0_u8; KBUF_LEN];
         let mut offset = 0;
         while offset < count {
             let len = (count - offset).min(kbuf.len());

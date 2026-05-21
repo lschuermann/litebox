@@ -3,6 +3,7 @@
 
 //! An in-memory file system, not backed by any physical device.
 
+use crate::platform::UserSliceMut;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -298,10 +299,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         Ok(())
     }
 
-    fn read(
+    fn read<B: crate::platform::UserSliceMut<Elem = u8>>(
         &self,
         fd: &FileFd<Platform>,
-        buf: &mut [u8],
+        mut buf: B,
         mut offset: Option<usize>,
     ) -> Result<usize, ReadError> {
         let descriptor_table = self.litebox.descriptor_table();
@@ -330,7 +331,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             .min(file.data.len());
         debug_assert!(start <= end);
         let retlen = end - start;
-        buf[..retlen].copy_from_slice(&file.data[start..end]);
+        // Source is a contiguous Rust slice; destination is a `UserSliceMut`,
+        // so a single bulk `copy_from_slice` suffices.
+        // TODO: map `B::AccessError` to a dedicated `ReadError` variant once
+        // one exists; for now any access failure surfaces as `Io`.
+        buf.get_range_mut(0, retlen)
+            .ok_or(ReadError::Io)?
+            .copy_from_slice(&file.data[start..end])
+            .map_err(|_| ReadError::Io)?;
         *position = end;
         Ok(retlen)
     }

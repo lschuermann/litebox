@@ -15,7 +15,7 @@ use std::time::Duration;
 use std::unimplemented;
 
 use litebox::fs::OFlags;
-use litebox::platform::UnblockedOrTimedOut;
+use litebox::platform::{ChunkedCopyError, UnblockedOrTimedOut, UserSliceMut};
 use litebox::platform::page_mgmt::{
     CowAllocationError, FixedAddressBehavior, MemoryRegionPermissions,
 };
@@ -2340,8 +2340,17 @@ unsafe fn interrupt_signal_handler(
 }
 
 impl litebox::platform::CrngProvider for LinuxUserland {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
-        getrandom::fill(buf).expect("getrandom failed");
+    fn fill_bytes_crng<B: UserSliceMut<Elem = u8> + ?Sized>(&self, buf: &mut B) -> Result<(), B::AccessError> {
+        buf.copy_from_chunked(&mut [0; 4096], |len, intermediate| {
+            getrandom::fill(&mut intermediate[..len]).expect("getrandom failed");
+            Ok(len)
+        }).map(|_len| ()).map_err(|e: ChunkedCopyError<B::AccessError, core::convert::Infallible>| {
+            match e {
+                ChunkedCopyError::Bounds => panic!("fill_bytes_crng copy_from_chunked bounds error"),
+                ChunkedCopyError::Access(a) => a,
+                ChunkedCopyError::Source(i) => match i {},
+            }
+        })
     }
 }
 

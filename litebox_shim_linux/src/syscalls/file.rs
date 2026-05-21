@@ -375,7 +375,7 @@ impl<FS: ShimFS> Task<FS> {
                 |fd| {
                     files
                         .fs
-                        .read(fd, &mut buf.borrow_mut(), offset)
+                        .read(fd, &mut buf.borrow_mut()[..], offset)
                         .map_err(Errno::from)
                 },
                 |fd| {
@@ -751,7 +751,7 @@ impl<FS: ShimFS> Task<FS> {
                     |fd| {
                         files
                             .fs
-                            .read(fd, &mut kernel_buffer, None)
+                            .read(fd, &mut kernel_buffer[..], None)
                             .map_err(Errno::from)
                     },
                     |_fd| todo!("net"),
